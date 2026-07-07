@@ -12,8 +12,6 @@ export const envSchema = z.object({
   DATABASE_URL: z.string().url(),
   DIRECT_URL: z.string().url(),
 
-  UPSTASH_REDIS_URL: z.string().url(),
-
   CLERK_SECRET_KEY: z.string().min(1),
   CLERK_WEBHOOK_SECRET: z.string().min(1),
   // Optional PEM for networkless JWT verification; falls back to fetching JWKS via
@@ -22,10 +20,13 @@ export const envSchema = z.object({
 
   GEMINI_API_KEY: z.string().min(1),
 
-  CLOUDFLARE_R2_ACCOUNT_ID: z.string().min(1),
-  CLOUDFLARE_R2_ACCESS_KEY_ID: z.string().min(1),
-  CLOUDFLARE_R2_SECRET_ACCESS_KEY: z.string().min(1),
-  CLOUDFLARE_R2_BUCKET_NAME: z.string().min(1),
+  // S3-compatible object storage (Supabase Storage in dev, Cloudflare R2 in prod —
+  // same interface, only these values change). See StorageService.
+  STORAGE_ENDPOINT: z.string().url(),
+  STORAGE_REGION: z.string().min(1),
+  STORAGE_ACCESS_KEY_ID: z.string().min(1),
+  STORAGE_SECRET_ACCESS_KEY: z.string().min(1),
+  STORAGE_BUCKET: z.string().min(1),
 });
 
 export type Env = z.infer<typeof envSchema>;
