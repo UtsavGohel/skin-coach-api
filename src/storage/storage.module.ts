@@ -1,9 +1,12 @@
-import { Module } from '@nestjs/common';
+import { Global, Module } from '@nestjs/common';
 
-import { CloudflareR2Service } from './cloudflare-r2.service';
+import { StorageService } from './storage.service';
 
+// Global so any feature module (scans now, profile images later) can inject the
+// shared StorageService without re-importing this module.
+@Global()
 @Module({
-  providers: [CloudflareR2Service],
-  exports: [CloudflareR2Service],
+  providers: [StorageService],
+  exports: [StorageService],
 })
 export class StorageModule {}

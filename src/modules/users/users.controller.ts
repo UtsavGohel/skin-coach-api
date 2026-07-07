@@ -36,6 +36,9 @@ export class UsersController {
 
   @Post('profile-image')
   uploadProfileImage(): never {
-    throw new NotImplementedException('Implemented in Phase 16 (Storage)');
+    // Deferred: the scan pipeline is the Phase 16 deliverable. Profile-image upload
+    // reuses StorageService but also needs read-signing of `users.profileImage` in
+    // getMe — folded into the mobile integration (Phase 21).
+    throw new NotImplementedException('Profile-image upload lands in Phase 21');
   }
 }

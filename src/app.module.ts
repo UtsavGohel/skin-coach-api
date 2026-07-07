@@ -21,15 +21,19 @@ import { ScanModule } from './modules/scan/scan.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
 import { UsersModule } from './modules/users/users.module';
-import { QueueModule } from './queue/bullmq.module';
+import { AiModule } from './ai/ai.module';
+import { PromptModule } from './prompts/prompt.module';
+import { QueueModule } from './queue/queue.module';
 import { StorageModule } from './storage/storage.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
     PrismaModule,
-    QueueModule,
+    AiModule,
+    PromptModule,
     StorageModule,
+    QueueModule,
     AuthModule,
     UsersModule,
     DashboardModule,

@@ -32,6 +32,21 @@ export class UsersService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  // Resolves the local `users.id` from a verified Clerk id — the owner-scoping
+  // primitive every feature module (scans, routines, …) uses to key its own rows
+  // off the JWT rather than trusting a client-supplied id. 404 if the mirror row is
+  // missing (webhook not landed yet, or account deleted).
+  async getLocalUserId(clerkId: string): Promise<string> {
+    const user = await this.prisma.user.findFirst({
+      where: { clerkId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    return user.id;
+  }
+
   // GET /users/me — resolves the local mirror from the verified Clerk id. The row
   // is created by the Clerk webhook (source of truth), so a miss here means the
   // webhook hasn't landed yet (or the account was deleted): a genuine 404.
