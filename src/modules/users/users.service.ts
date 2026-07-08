@@ -1,5 +1,8 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createClerkClient, type ClerkClient } from '@clerk/backend';
 
+import type { Env } from '../../config/env.schema';
 import { PrismaService } from '../../database/prisma.service';
 import type {
   ClerkUserData,
@@ -29,30 +32,37 @@ export interface UserResponse {
 @Injectable()
 export class UsersService {
   private readonly logger = new Logger(UsersService.name);
+  private readonly clerk: ClerkClient;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    config: ConfigService<Env, true>,
+  ) {
+    this.clerk = createClerkClient({
+      secretKey: config.get('CLERK_SECRET_KEY', { infer: true }),
+    });
+  }
 
   // Resolves the local `users.id` from a verified Clerk id — the owner-scoping
-  // primitive every feature module (scans, routines, …) uses to key its own rows
-  // off the JWT rather than trusting a client-supplied id. 404 if the mirror row is
-  // missing (webhook not landed yet, or account deleted).
+  // primitive every feature module (scans, routines, …) uses. If the mirror row
+  // isn't there yet (webhook not landed, or the clerkId churned), it's provisioned
+  // just-in-time from Clerk, so the app never depends on webhook timing.
   async getLocalUserId(clerkId: string): Promise<string> {
     const user = await this.prisma.user.findFirst({
       where: { clerkId, deletedAt: null },
       select: { id: true },
     });
-    if (!user) {
-      throw new NotFoundException('User not found');
+    if (user) {
+      return user.id;
     }
-    return user.id;
+    return this.provisionFromClerk(clerkId);
   }
 
-  // GET /users/me — resolves the local mirror from the verified Clerk id. The row
-  // is created by the Clerk webhook (source of truth), so a miss here means the
-  // webhook hasn't landed yet (or the account was deleted): a genuine 404.
+  // GET /users/me — resolves (JIT-provisioning if needed) then returns the profile.
   async getMe(clerkId: string): Promise<UserResponse> {
-    const user = await this.prisma.user.findFirst({
-      where: { clerkId, deletedAt: null },
+    const id = await this.getLocalUserId(clerkId);
+    const user = await this.prisma.user.findUnique({
+      where: { id },
       include: { profile: true },
     });
     if (!user) {
@@ -64,13 +74,7 @@ export class UsersService {
   // PATCH /users/me — updates the user's name and upserts their skin profile.
   // Undefined DTO fields are skipped by Prisma, so this is a true partial update.
   async updateMe(clerkId: string, dto: UpdateMeDto): Promise<UserResponse> {
-    const user = await this.prisma.user.findFirst({
-      where: { clerkId, deletedAt: null },
-      select: { id: true },
-    });
-    if (!user) {
-      throw new NotFoundException('User not found');
-    }
+    const userId = await this.getLocalUserId(clerkId);
 
     const profileData = {
       age: dto.age,
@@ -84,12 +88,12 @@ export class UsersService {
 
     await this.prisma.$transaction([
       this.prisma.user.update({
-        where: { id: user.id },
+        where: { id: userId },
         data: { fullName: dto.fullName },
       }),
       this.prisma.userProfile.upsert({
-        where: { userId: user.id },
-        create: { userId: user.id, ...profileData },
+        where: { userId },
+        create: { userId, ...profileData },
         update: profileData,
       }),
     ]);
@@ -114,34 +118,82 @@ export class UsersService {
     }
   }
 
-  private async upsertFromClerk(data: ClerkUserData): Promise<void> {
+  // JIT provisioning: the request has a verified Clerk JWT but no local row yet
+  // (webhook not landed, or a churned clerkId). Fetch the user straight from Clerk and
+  // mirror it, so /users/me and PATCH never fail on webhook timing.
+  private async provisionFromClerk(clerkId: string): Promise<string> {
+    let clerkUser;
+    try {
+      clerkUser = await this.clerk.users.getUser(clerkId);
+    } catch (error) {
+      this.logger.warn(
+        `Could not fetch Clerk user ${clerkId}: ${
+          error instanceof Error ? error.message : 'unknown error'
+        }`,
+      );
+      throw new NotFoundException('User not found');
+    }
+    const id = await this.upsertFromClerk({
+      id: clerkUser.id,
+      email_addresses: clerkUser.emailAddresses.map((e) => ({
+        id: e.id,
+        email_address: e.emailAddress,
+      })),
+      primary_email_address_id: clerkUser.primaryEmailAddressId,
+      first_name: clerkUser.firstName,
+      last_name: clerkUser.lastName,
+      image_url: clerkUser.imageUrl,
+    });
+    if (!id) {
+      throw new NotFoundException('User not found');
+    }
+    return id;
+  }
+
+  private async upsertFromClerk(data: ClerkUserData): Promise<string | null> {
     const email = this.primaryEmail(data);
     if (!email) {
       // Our schema requires a unique, non-null email; a Clerk user without one
       // can't be mirrored. Skip rather than crash the webhook (which would make
       // Clerk retry forever). Logged so it's visible if it ever happens.
       this.logger.warn(`Clerk user ${data.id} has no email; skipping sync`);
-      return;
+      return null;
     }
 
     const fullName = this.fullName(data);
-    await this.prisma.user.upsert({
-      where: { clerkId: data.id },
-      create: {
-        clerkId: data.id,
-        email,
-        fullName,
-        profileImage: data.image_url,
-      },
-      // Re-activate on update in case a previously soft-deleted clerkId returns.
-      update: {
-        email,
-        fullName,
-        profileImage: data.image_url,
-        deletedAt: null,
-      },
+    const profileImage = data.image_url;
+
+    // Match on clerkId OR email so all these resolve to a single row without ever
+    // tripping the unique-email constraint: a re-sync of the same user, a soft-deleted
+    // row returning, and — crucially — the same person signing in under a NEW clerkId
+    // with the same email (account-linking off / a fresh Clerk user). Email is treated
+    // as the stable identity, so the existing row is re-pointed to the new clerkId.
+    const existing = await this.prisma.user.findFirst({
+      where: { OR: [{ clerkId: data.id }, { email }] },
+      select: { id: true },
+    });
+
+    if (existing) {
+      await this.prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          clerkId: data.id,
+          email,
+          fullName,
+          profileImage,
+          deletedAt: null,
+        },
+      });
+      this.logger.log(`Synced Clerk user ${data.id}`);
+      return existing.id;
+    }
+
+    const created = await this.prisma.user.create({
+      data: { clerkId: data.id, email, fullName, profileImage },
+      select: { id: true },
     });
     this.logger.log(`Synced Clerk user ${data.id}`);
+    return created.id;
   }
 
   private async softDeleteByClerkId(clerkId: string): Promise<void> {

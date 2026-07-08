@@ -9,5 +9,6 @@ import { RoutineService } from './routine.service';
   imports: [UsersModule],
   controllers: [RoutineController],
   providers: [RoutineService, ClerkAuthGuard],
+  exports: [RoutineService],
 })
 export class RoutineModule {}

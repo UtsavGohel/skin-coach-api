@@ -129,6 +129,108 @@ describe('ScanService', () => {
     });
   });
 
+  describe('getScanResult', () => {
+    const completedScan = {
+      id: 'scan_2',
+      status: 'completed',
+      scanDate: new Date('2026-07-02'),
+      imageUrl: 'scans/u1/today.jpg',
+      analysis: {
+        overallScore: 86,
+        confidenceScore: 0.95,
+        metricsDetail: { acne: { score: 80 } },
+        acneScore: 80,
+        hydrationScore: 82,
+        rednessScore: 88,
+        pigmentationScore: 70,
+        textureScore: 80,
+        oilinessScore: 60,
+        poresScore: 70,
+        wrinkleScore: 90,
+        darkCircleScore: 76,
+      },
+      insight: {
+        summary: 'Looking calmer today.',
+        recommendation: 'Keep hydrating.',
+        positiveChanges: 'Redness down.',
+        attentionNeeded: null,
+        nextSteps: 'See you tomorrow.',
+      },
+    };
+
+    it('returns only the status while still processing', async () => {
+      prisma.skinScan.findFirst.mockResolvedValue({
+        status: 'processing',
+        analysis: null,
+        insight: null,
+        scanDate: new Date('2026-07-02'),
+        imageUrl: 'scans/u1/today.jpg',
+      });
+
+      const res = await service.getScanResult('clerk_1', 'scan_2');
+
+      expect(res).toEqual({ status: 'processing' });
+      expect(storage.createDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('returns the result with backend-computed trend vs the previous scan', async () => {
+      prisma.skinScan.findFirst
+        .mockResolvedValueOnce(completedScan)
+        .mockResolvedValueOnce({
+          analysis: {
+            overallScore: 80,
+            acneScore: 70,
+            hydrationScore: 80,
+            rednessScore: 82,
+            pigmentationScore: 70,
+            textureScore: 78,
+            oilinessScore: 60,
+            poresScore: 68,
+            wrinkleScore: 90,
+            darkCircleScore: 70,
+          },
+        });
+      storage.createDownloadUrl.mockResolvedValue('https://get');
+
+      const res = await service.getScanResult('clerk_1', 'scan_2');
+
+      expect(res.status).toBe('completed');
+      expect(res.date).toEqual(new Date('2026-07-02'));
+      expect(res.score).toBe(86);
+      expect(res.confidence).toBe(0.95);
+      expect(res.previousScore).toBe(80);
+      expect(res.scoreDelta).toBe(6);
+      // per-metric change = today's flat score − previous flat score
+      expect(res.changes).toMatchObject({
+        acne: 10,
+        redness: 6,
+        darkCircles: 6,
+      });
+      expect(res.imageUrl).toBe('https://get');
+      expect(res.insight?.summary).toBe('Looking calmer today.');
+    });
+
+    it('returns a null previousScore and no changes on the first scan', async () => {
+      prisma.skinScan.findFirst
+        .mockResolvedValueOnce(completedScan)
+        .mockResolvedValueOnce(null);
+      storage.createDownloadUrl.mockResolvedValue('https://get');
+
+      const res = await service.getScanResult('clerk_1', 'scan_2');
+
+      expect(res.previousScore).toBeNull();
+      expect(res.scoreDelta).toBe(0);
+      expect(res.changes).toEqual({});
+    });
+
+    it('404s for a missing or foreign scan', async () => {
+      prisma.skinScan.findFirst.mockResolvedValue(null);
+      await expect(
+        service.getScanResult('clerk_1', 'x'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
   describe('getScanStatus', () => {
     it('returns the status for an owned scan', async () => {
       prisma.skinScan.findFirst.mockResolvedValue({ status: 'processing' });

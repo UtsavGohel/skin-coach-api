@@ -8,11 +8,27 @@ import {
 } from '@nestjs/common';
 
 import { PrismaService } from '../../database/prisma.service';
+import { METRIC_KEYS } from '../analysis/analysis.schema';
 import { ScanQueue } from '../../queue/scan-queue';
 import { StorageService } from '../../storage/storage.service';
 import { UsersService } from '../users/users.service';
 import type { CreateScanDto } from './dto/create-scan.dto';
 import type { CreateUploadUrlDto } from './dto/create-upload-url.dto';
+
+// Maps a metric key → its flat score column on skin_analysis (mirrors the map in
+// AnalysisService — kept local so the read path doesn't depend on the pipeline). Used
+// to compute the per-metric change vs. the previous scan on read (docs/06 Step 7).
+const METRIC_COLUMN: Record<(typeof METRIC_KEYS)[number], string> = {
+  acne: 'acneScore',
+  hydration: 'hydrationScore',
+  redness: 'rednessScore',
+  pigmentation: 'pigmentationScore',
+  texture: 'textureScore',
+  oiliness: 'oilinessScore',
+  pores: 'poresScore',
+  wrinkles: 'wrinkleScore',
+  darkCircles: 'darkCircleScore',
+};
 
 export interface UploadUrlResponse {
   uploadUrl: string;
@@ -37,8 +53,15 @@ export interface ScanHistoryEntry {
 
 export interface ScanResultResponse {
   status: string;
+  date?: Date;
   score?: number;
   confidence?: number;
+  // Trend vs. the previous completed scan (docs/06 Step 7 — computed by the backend,
+  // not Gemini). previousScore is null on the user's first scan; changes is per-metric
+  // (current score − previous score), empty on the first scan.
+  previousScore?: number | null;
+  scoreDelta?: number;
+  changes?: Record<string, number>;
   metrics?: unknown; // full metricsDetail JSON (docs/16 shape)
   insight?: {
     summary: string;
@@ -48,6 +71,12 @@ export interface ScanResultResponse {
     nextSteps: string | null;
   };
   imageUrl?: string;
+}
+
+interface ScanComparison {
+  previousScore: number | null;
+  scoreDelta: number;
+  changes: Record<string, number>;
 }
 
 @Injectable()
@@ -123,11 +152,18 @@ export class ScanService {
       return { status: scan.status };
     }
 
-    const imageUrl = await this.storage.createDownloadUrl(scan.imageUrl);
+    const [imageUrl, comparison] = await Promise.all([
+      this.storage.createDownloadUrl(scan.imageUrl),
+      this.computeComparison(userId, scan.scanDate, scan.analysis),
+    ]);
     return {
       status: scan.status,
+      date: scan.scanDate,
       score: scan.analysis.overallScore,
       confidence: scan.analysis.confidenceScore,
+      previousScore: comparison.previousScore,
+      scoreDelta: comparison.scoreDelta,
+      changes: comparison.changes,
       metrics: scan.analysis.metricsDetail,
       insight: {
         summary: scan.insight.summary,
@@ -199,6 +235,44 @@ export class ScanService {
         }`,
       );
     }
+  }
+
+  // docs/06 Step 7: the trend math is the backend's job (not Gemini). Compares this
+  // scan's analysis against the most recent earlier completed scan and returns the
+  // overall delta + per-metric change the Results screen renders. First scan → no
+  // previous, so previousScore is null and there are no per-metric changes.
+  private async computeComparison(
+    userId: string,
+    scanDate: Date,
+    current: Record<string, unknown>,
+  ): Promise<ScanComparison> {
+    const previous = await this.prisma.skinScan.findFirst({
+      where: {
+        userId,
+        status: 'completed',
+        deletedAt: null,
+        scanDate: { lt: scanDate },
+      },
+      orderBy: { scanDate: 'desc' },
+      include: { analysis: true },
+    });
+
+    if (!previous?.analysis) {
+      return { previousScore: null, scoreDelta: 0, changes: {} };
+    }
+
+    const prev = previous.analysis as unknown as Record<string, number>;
+    const changes: Record<string, number> = {};
+    for (const key of METRIC_KEYS) {
+      const column = METRIC_COLUMN[key];
+      changes[key] = (current[column] as number) - prev[column];
+    }
+
+    return {
+      previousScore: prev.overallScore,
+      scoreDelta: (current.overallScore as number) - prev.overallScore,
+      changes,
+    };
   }
 
   // Defends against a caller passing someone else's (or a crafted) key into

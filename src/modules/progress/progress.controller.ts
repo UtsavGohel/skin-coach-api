@@ -6,6 +6,7 @@ import { ClerkAuthGuard } from '../../guards/clerk-auth.guard';
 import { ProgressService } from './progress.service';
 import type {
   ChartPoint,
+  ProgressData,
   ProgressSummary,
   TimelineEntry,
   TrendRange,
@@ -16,7 +17,15 @@ import type {
 export class ProgressController {
   constructor(private readonly progressService: ProgressService) {}
 
+  // The full progress_trends payload the mobile app renders (score trend, metric
+  // trends, before/after, milestones). The narrower summary/timeline/chart routes
+  // below remain for other consumers.
   @Get()
+  getProgress(@CurrentUser() auth: AuthContext): Promise<ProgressData> {
+    return this.progressService.getProgressData(auth.clerkId);
+  }
+
+  @Get('summary')
   getSummary(@CurrentUser() auth: AuthContext): Promise<ProgressSummary> {
     return this.progressService.getSummary(auth.clerkId);
   }

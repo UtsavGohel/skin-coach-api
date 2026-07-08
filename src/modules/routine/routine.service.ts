@@ -24,11 +24,15 @@ export interface RoutineResponse {
   items: RoutineItemResponse[];
 }
 
+export type WeekDayStatus = 'complete' | 'missed' | 'today' | 'upcoming';
+
 export interface RoutineStats {
   currentStreak: number;
   weeklyConsistency: number;
   completedThisWeek: number;
   activeItems: number;
+  // Mon→Sun of the current week, each day's real completion status (for the strip).
+  weeklyDays: { label: string; status: WeekDayStatus }[];
 }
 
 // An item optionally carrying today's log (present when the query included it).
@@ -152,19 +156,28 @@ export class RoutineService {
 
   async getStats(clerkId: string): Promise<RoutineStats> {
     const userId = await this.users.getLocalUserId(clerkId);
-    const [activeItems, completedThisWeek, currentStreak] = await Promise.all([
-      this.prisma.routineItem.count({
-        where: {
-          deletedAt: null,
-          isActive: true,
-          routine: { userId, deletedAt: null, isActive: true },
-        },
-      }),
-      this.prisma.routineLog.count({
-        where: { userId, completed: true, logDate: { gte: this.daysAgo(7) } },
-      }),
-      this.computeStreak(userId),
-    ]);
+    const [activeItems, completedThisWeek, currentStreak, weekLogs] =
+      await Promise.all([
+        this.prisma.routineItem.count({
+          where: {
+            deletedAt: null,
+            isActive: true,
+            routine: { userId, deletedAt: null, isActive: true },
+          },
+        }),
+        this.prisma.routineLog.count({
+          where: { userId, completed: true, logDate: { gte: this.daysAgo(7) } },
+        }),
+        this.computeStreak(userId),
+        this.prisma.routineLog.findMany({
+          where: {
+            userId,
+            completed: true,
+            logDate: { gte: this.startOfWeekUtc() },
+          },
+          select: { logDate: true },
+        }),
+      ]);
 
     const weeklyConsistency =
       activeItems > 0
@@ -174,7 +187,44 @@ export class RoutineService {
           )
         : 0;
 
-    return { currentStreak, weeklyConsistency, completedThisWeek, activeItems };
+    const completedDays = new Set(weekLogs.map((l) => this.dayKey(l.logDate)));
+
+    return {
+      currentStreak,
+      weeklyConsistency,
+      completedThisWeek,
+      activeItems,
+      weeklyDays: this.buildWeekDays(completedDays),
+    };
+  }
+
+  // Mon→Sun of the current (UTC) week with each day's real status: complete when a
+  // routine was logged, today gets the dashed-ring state, past unlogged days are missed,
+  // future days upcoming. Never fabricated — driven entirely by routine_logs.
+  private buildWeekDays(
+    completedDays: Set<string>,
+  ): { label: string; status: WeekDayStatus }[] {
+    const labels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+    const monday = this.startOfWeekUtc();
+    const todayKey = this.dayKey(new Date());
+    return labels.map((label, i) => {
+      const d = new Date(monday);
+      d.setUTCDate(monday.getUTCDate() + i);
+      const key = this.dayKey(d);
+      let status: WeekDayStatus;
+      if (key > todayKey) status = 'upcoming';
+      else if (key === todayKey)
+        status = completedDays.has(key) ? 'complete' : 'today';
+      else status = completedDays.has(key) ? 'complete' : 'missed';
+      return { label, status };
+    });
+  }
+
+  private startOfWeekUtc(): Date {
+    const t = new Date(new Date().toISOString().slice(0, 10));
+    const offset = (t.getUTCDay() + 6) % 7; // days since Monday (Mon=0)
+    t.setUTCDate(t.getUTCDate() - offset);
+    return t;
   }
 
   // Consecutive days (ending today, or yesterday as grace) with ≥1 completed item.
